@@ -183,8 +183,71 @@ Definition br_memcxor := func! (p_d, p_s, n, m) {
 }.
 
 
-Lemma br_memset_ok : program_logic_goal_for_function! br_memset.
-Admitted.
+Local Lemma sep_of_list_word_at_cons (bb : Init.Byte.byte) (ll : list Init.Byte.byte) (aa : word.rep)
+  (Hl : Z.of_nat (Datatypes.length ll) < 2^64) :
+  Lift1Prop.iff1 (sepclause_of_map ((cons bb ll)$@aa))
+                 (sep (ptsto aa bb) (sepclause_of_map (ll$@(word.add aa (word.of_Z 1))))).
+Proof.
+  rewrite <-(Array.array1_iff_eq_of_list_word_at aa (cons bb ll)) by (cbn [Datatypes.length]; lia).
+  rewrite <-(Array.array1_iff_eq_of_list_word_at (word.add aa (word.of_Z 1)) ll) by lia.
+  cbn [Array.array]. reflexivity.
+Qed.
 
+Lemma br_memset_ok : program_logic_goal_for_function! br_memset.
+Proof.
+  cbv [spec_of_br_memset]; repeat straightline.
+  refine ((Loops.tailrec
+    (HList.polymorphic_list.cons _ (HList.polymorphic_list.cons _ HList.polymorphic_list.nil))
+    ((cons "p_d" (cons "v" (cons "n" nil))) : list String.string))
+    (fun k (d : list Byte.byte) (R : Interface.map.rep -> Prop) t m p_d v n =>
+       PrimitivePair.pair.mk
+       (k = word.unsigned n /\ Z.of_nat (length d) = word.unsigned n /\ (d$@p_d * R)%sep m)
+       (fun T M P_D V N =>
+          T = t /\ ((repeat (Byte.byte.of_Z (word.unsigned v)) (Z.to_nat (word.unsigned n)))$@p_d * R)%sep M))
+    (fun x y => 0 <= x < y)
+    _ _ _ _ _ _ _);
+  Loops.loop_simpl.
+  all: try exact (Z.lt_wf 0).
+  all: try (repeat straightline).
+  1: exact (conj H0 H).
+  3: ecancel_assumption.
+  2: { destruct x; cbn [Datatypes.length] in H2; [|exfalso; lia].
+       rewrite H1; cbn [Z.to_nat repeat]; exact H3. }
+  destruct x as [|b x]; cbn [Datatypes.length] in H2; [exfalso; lia|].
+  pose proof word.unsigned_range x3.
+  seprewrite_in_by sep_of_list_word_at_cons H3 ltac:(lia).
+  repeat straightline.
+  eexists x, _, (word.unsigned n).
+  repeat straightline.
+  1: { split; [ZnWords.ZnWords | ecancel_assumption]. }
+  split; [ZnWords.ZnWords|].
+  intros T M ? ? ? [HT HM]; split; [exact HT|].
+  replace (Z.to_nat (word.unsigned x3)) with (S (Z.to_nat (word.unsigned n)))
+    by (subst n; ZnWords.ZnWords).
+  cbn [repeat].
+  use_sep_assumption.
+  rewrite sep_of_list_word_at_cons.
+  1: cancel.
+  rewrite repeat_length; ZnWords.ZnWords.
+Qed.
+
+(* NOTE: this is NOT provable as stated -- [br_memcxor] does not satisfy
+   [spec_of_br_memcxor], for two independent reasons:
+
+   1. The loop never advances [p_s].  Every iteration re-reads s[0], so the
+      program computes out[i] = d[i] op (mask & s[0]) rather than combining
+      d and s elementwise.  Counterexample: n=2, d=[x00;x00], s=[x00;xff],
+      mask=-1 gives [x00;x00], while the spec demands [x00;xff].
+
+   2. The program's [^] is [bopname.xor] (Z.lxor), but the spec is stated in
+      terms of [Specs.Byte.xor], which despite its name is defined as
+      [byte.of_Z (Z.lor a b)] -- OR, not XOR.  Counterexample: n=1, d=[x01],
+      s=[x01], mask=-1 gives [x00] but the spec demands [x01].
+
+   The spec is exactly right for a "conditional OR" that advances both
+   pointers; the callers (Jacobian.v, JacobianAffine.v) zero the destination
+   with br_memset first, where lor and lxor agree, which is presumably why
+   the mismatch went unnoticed.  Fixing this means changing the program (or
+   Byte.xor), not the theorem, so it is left admitted here. *)
 Lemma br_memcxor_ok : program_logic_goal_for_function! br_memcxor.
 Admitted.
