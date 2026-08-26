@@ -151,48 +151,59 @@ Section WithParameters.
     + reflexivity.
  Qed.
 
-  Theorem array_small:
-  forall start arr R m,
-    m =* array scalar (word.of_Z 8) start arr * R  ->
-   Z.of_nat (@length (@word.rep 64 word) arr) * 8 < 2 ^ 64
-  .
-  Proof.
-    Admitted.
-
-  (* NOTE: [array_small] above is FALSE as stated, and is therefore left [Admitted].
-     A list [arr] of 2^61 words occupies exactly 2^61 * 8 = 2^64 bytes, i.e. it tiles
-     the whole 64-bit address space exactly once, with no overlap at all, so the
+  (* NOTE: this file used to contain a theorem [array_small] claiming that a single
+     [array scalar (word.of_Z 8) start arr] in memory already forces
+     [Z.of_nat (length arr) * 8 < 2 ^ 64].  That statement is FALSE: a list [arr] of
+     2^61 words occupies exactly 2^61 * 8 = 2^64 bytes, i.e. it tiles the whole
+     64-bit address space exactly once, with no overlap at all, so the
      separation-logic hypothesis is satisfiable (take R := emp True and m the total
-     memory) while the conclusion 2^64 < 2^64 is false.  This is proved formally in
-     [array_small_is_false] below.  The correct -- and tight -- statement is
-     [array_small_le]: the bound is [<=], not [<]. *)
+     memory) while the conclusion 2^64 < 2^64 is false.  It is refuted formally in
+     [array_small_is_false] below.  What is true of a single array is the tight bound
+     [array_small_le] ([<=], not [<]); to get the strict bound one needs a second,
+     disjoint, nonempty array in the same memory, which is [array_small_strict]. *)
 
-  Lemma scalar_nonaliasing :
-    forall a x y (Rr : mem -> Prop) (mm : mem),
-      ~ (mm =* scalar a x * scalar a y * Rr).
+  (* Two [scalar]s whose base addresses are less than 8 bytes apart both claim the
+     byte at the higher of the two addresses, so they cannot occupy disjoint pieces
+     of a single memory. *)
+  Lemma scalar_nonaliasing_offset :
+    forall a b x y (Rr : mem -> Prop) (mm : mem),
+      word.unsigned (word.sub b a) < 8 ->
+      ~ (mm =* scalar a x * scalar b y * Rr).
   Proof.
-    intros a x y Rr mm HH.
+    intros a b x y Rr mm Hoff HH.
     destruct HH as (m1 & m2 & Hs & H1 & _).
     destruct H1 as (ma & mb & Hs2 & Ha & Hb).
     cbv [scalar truncated_word truncated_scalar sepclause_of_map] in Ha, Hb.
     subst.
     destruct Hs2 as (_ & Hd).
-    assert (Hne : forall z, exists b,
+    assert (Hbp : bytes_per (width:=64) access_size.word = 8%nat) by reflexivity.
+    assert (Hne : forall z k, 0 <= k < 8 -> exists c,
                  nth_error (LittleEndianList.le_split
-                              (bytes_per (width:=64) access_size.word) z) 0 = Some b).
-    { intros z. destruct (nth_error _ 0) eqn:E; eauto.
-      apply nth_error_None in E. rewrite LittleEndianList.length_le_split in E.
-      vm_compute in E. Lia.lia. }
-    destruct (Hne (word.unsigned x)) as (bx & Ex).
-    destruct (Hne (word.unsigned y)) as (byy & Ey).
-    eapply Hd with (k:=a) (v1:=bx) (v2:=byy);
-      rewrite map.get_of_list_word_at;
-      rewrite word.unsigned_sub, Z.sub_diag; cbv [word.wrap];
-      rewrite Z.mod_0_l by (vm_compute; discriminate);
-      assumption.
+                              (bytes_per (width:=64) access_size.word) z)
+                   (Z.to_nat k) = Some c).
+    { intros z k Hk. destruct (nth_error _ (Z.to_nat k)) eqn:E; eauto.
+      apply nth_error_None in E.
+      rewrite LittleEndianList.length_le_split, Hbp in E. Lia.lia. }
+    destruct (Hne (word.unsigned x) (word.unsigned (word.sub b a))
+                ltac:(pose proof (word.unsigned_range (word.sub b a)); Lia.lia))
+      as (bx & Ex).
+    destruct (Hne (word.unsigned y) 0 ltac:(Lia.lia)) as (byy & Ey).
+    eapply Hd with (k:=b) (v1:=bx) (v2:=byy); rewrite map.get_of_list_word_at.
+    - exact Ex.
+    - rewrite word.unsigned_sub, Z.sub_diag; cbv [word.wrap];
+        rewrite Z.mod_0_l by (vm_compute; discriminate); exact Ey.
   Qed.
 
-  (* The provable, tight version of [array_small]. *)
+  Lemma scalar_nonaliasing :
+    forall a x y (Rr : mem -> Prop) (mm : mem),
+      ~ (mm =* scalar a x * scalar a y * Rr).
+  Proof.
+    intros a x y Rr mm. apply scalar_nonaliasing_offset.
+    rewrite word.unsigned_sub, Z.sub_diag. cbv [word.wrap].
+    rewrite Z.mod_0_l by (vm_compute; discriminate). Lia.lia.
+  Qed.
+
+  (* The provable, tight version of the single-array footprint bound. *)
   Theorem array_small_le:
     forall start arr R m,
       m =* array scalar (word.of_Z 8) start arr * R  ->
@@ -221,7 +232,67 @@ Section WithParameters.
     ecancel_assumption.
   Qed.
 
-  (* [array_small] as stated is refutable: the boundary case length arr = 2^61. *)
+  (* The strict version of the (false) [array_small]: as soon as a *second*,
+     disjoint, nonempty array shares the memory, the first array can no longer tile
+     the whole address space, so its footprint bound becomes strict.
+
+     Proof sketch: [array_small_le] already gives [<=], so the only case to rule out
+     is [length arr * 8 = 2 ^ 64], i.e. [length arr = 2 ^ 61].  Then, writing
+     [d = word.unsigned (start2 - start)], the [d / 8]-th element of [arr] sits at
+     address [start + 8 * (d / 8)], which is within [d mod 8 < 8] bytes below
+     [start2], where the head of [arr2] sits; the two scalars therefore overlap,
+     contradicting disjointness ([scalar_nonaliasing_offset]). *)
+  Theorem array_small_strict:
+    forall start arr start2 arr2 R m,
+      m =* array scalar (word.of_Z 8) start arr *
+           array scalar (word.of_Z 8) start2 arr2 * R ->
+      (0 < length arr2)%nat ->
+      Z.of_nat (@length (@word.rep 64 word) arr) * 8 < 2 ^ 64.
+  Proof.
+    intros start arr start2 arr2 R m H Hne2.
+    assert (Hp : 2 ^ 64 = 8 * 2 ^ 61) by reflexivity.
+    assert (Hle : Z.of_nat (length arr) * 8 <= 2 ^ 64)
+      by (eapply array_small_le with (m := m) (start := start); ecancel_assumption).
+    assert (Hcase : Z.of_nat (length arr) * 8 < 2 ^ 64
+                    \/ Z.of_nat (length arr) * 8 = 2 ^ 64) by Lia.lia.
+    destruct Hcase as [Hlt | Heq]; [ exact Hlt | exfalso ].
+    (* [arr] tiles the whole address space, so it covers [start2] as well. *)
+    assert (Hdec : exists q rr, word.unsigned (word.sub start2 start) = 8 * q + rr
+                                /\ 0 <= rr < 8 /\ 0 <= q < 2 ^ 61).
+    { exists (word.unsigned (word.sub start2 start) / 8),
+        (word.unsigned (word.sub start2 start) mod 8).
+      pose proof (word.unsigned_range (word.sub start2 start)).
+      pose proof (Z.div_mod (word.unsigned (word.sub start2 start)) 8
+                    ltac:(Lia.lia)).
+      pose proof (Z.mod_pos_bound (word.unsigned (word.sub start2 start)) 8
+                    ltac:(Lia.lia)).
+      repeat split; Lia.lia. }
+    destruct Hdec as (q & rr & Hqrr & Hrr & Hqr).
+    assert (Hlen : (Z.to_nat q < length arr)%nat) by Lia.lia.
+    case (@nth_split _ (Z.to_nat q) arr (word.of_Z 0) Hlen) as (xs & ys & E & L).
+    rewrite E in H.
+    seprewrite_in @array_append H.
+    assert (H8 : word.unsigned (word.of_Z 8 : @word.rep 64 word) = 8)
+      by (rewrite word.unsigned_of_Z; reflexivity).
+    assert (Hid : Z.of_nat (Z.to_nat q) = q) by (rewrite Z2Nat.id; Lia.lia).
+    rewrite L, Hid, H8 in H.
+    destruct arr2 as [|y0 arr2']; [ cbn [Datatypes.length] in Hne2; Lia.lia | ].
+    cbn [array] in H.
+    eapply scalar_nonaliasing_offset with
+      (a := word.add start (word.of_Z (8 * q))) (b := start2).
+    - replace (word.sub start2 (word.add start (word.of_Z (8 * q))))
+        with (word.sub (word.sub start2 start) (word.of_Z (8 * q))) by ring.
+      rewrite word.unsigned_sub, word.unsigned_of_Z. cbv [word.wrap].
+      rewrite (Z.mod_small (8 * q) (2 ^ 64)) by Lia.lia.
+      rewrite Hqrr.
+      replace (8 * q + rr - 8 * q) with rr by ring.
+      rewrite Z.mod_small by Lia.lia. Lia.lia.
+    - ecancel_assumption.
+  Qed.
+
+  (* Documents why the ORIGINAL [array_small] was wrong (regression guard): the
+     statement it made about a single array is refutable, at the boundary case
+     length arr = 2^61. *)
   Theorem array_small_is_false :
     ~ (forall start arr R m,
           m =* array scalar (word.of_Z 8) start arr * R  ->
@@ -664,9 +735,18 @@ Section WithParameters.
                   rewrite Z.mod_pow_full. rewrite ri_correct. rewrite Z.pow_1_l; try Lia.lia. rewrite Zmod_1_l; try Lia.lia.
 
                   }
-                  assert (exists Rsnew, a0 =* array scalar (word.of_Z 8) Sstart' Snew * Rsnew).
+                  (* [Snew] alone does not bound its own length strictly (see the
+                     NOTE on [array_small] near the top of this file); we use the
+                     fact that the disjoint, equally long array [A'] also lives in
+                     [a0], via [array_small_strict]. *)
+                  assert (exists Rsnew, a0 =* array scalar (word.of_Z 8) Sstart' Snew *
+                                                array scalar (word.of_Z 8) Astart' A' * Rsnew).
                   2: {
-                    destruct H17 as [Rsnew H17]. apply array_small with (start := Sstart') (m := a0) (R := Rsnew). apply H17.
+                    destruct H17 as [Rsnew H17].
+                    apply array_small_strict with (start := Sstart') (start2 := Astart')
+                        (arr2 := A') (m := a0) (R := Rsnew).
+                    - apply H17.
+                    - Lia.lia.
                   }
                   eexists. ecancel_assumption.
               }
