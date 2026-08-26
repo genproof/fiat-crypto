@@ -159,6 +159,115 @@ Section WithParameters.
   Proof.
     Admitted.
 
+  (* NOTE: [array_small] above is FALSE as stated, and is therefore left [Admitted].
+     A list [arr] of 2^61 words occupies exactly 2^61 * 8 = 2^64 bytes, i.e. it tiles
+     the whole 64-bit address space exactly once, with no overlap at all, so the
+     separation-logic hypothesis is satisfiable (take R := emp True and m the total
+     memory) while the conclusion 2^64 < 2^64 is false.  This is proved formally in
+     [array_small_is_false] below.  The correct -- and tight -- statement is
+     [array_small_le]: the bound is [<=], not [<]. *)
+
+  Lemma scalar_nonaliasing :
+    forall a x y (Rr : mem -> Prop) (mm : mem),
+      ~ (mm =* scalar a x * scalar a y * Rr).
+  Proof.
+    intros a x y Rr mm HH.
+    destruct HH as (m1 & m2 & Hs & H1 & _).
+    destruct H1 as (ma & mb & Hs2 & Ha & Hb).
+    cbv [scalar truncated_word truncated_scalar sepclause_of_map] in Ha, Hb.
+    subst.
+    destruct Hs2 as (_ & Hd).
+    assert (Hne : forall z, exists b,
+                 nth_error (LittleEndianList.le_split
+                              (bytes_per (width:=64) access_size.word) z) 0 = Some b).
+    { intros z. destruct (nth_error _ 0) eqn:E; eauto.
+      apply nth_error_None in E. rewrite LittleEndianList.length_le_split in E.
+      vm_compute in E. Lia.lia. }
+    destruct (Hne (word.unsigned x)) as (bx & Ex).
+    destruct (Hne (word.unsigned y)) as (byy & Ey).
+    eapply Hd with (k:=a) (v1:=bx) (v2:=byy);
+      rewrite map.get_of_list_word_at;
+      rewrite word.unsigned_sub, Z.sub_diag; cbv [word.wrap];
+      rewrite Z.mod_0_l by (vm_compute; discriminate);
+      assumption.
+  Qed.
+
+  (* The provable, tight version of [array_small]. *)
+  Theorem array_small_le:
+    forall start arr R m,
+      m =* array scalar (word.of_Z 8) start arr * R  ->
+      Z.of_nat (@length (@word.rep 64 word) arr) * 8 <= 2 ^ 64.
+  Proof.
+    intros start arr R m H.
+    destruct (Z.leb_spec (Z.of_nat (length arr) * 8) (2 ^ 64)) as [Hb|Hb];
+      [ exact Hb | exfalso ].
+    assert (Hid : Z.of_nat (Z.to_nat (2 ^ 61)) = 2 ^ 61)
+      by (rewrite Z2Nat.id; [reflexivity | Lia.lia]).
+    assert (Hp : 2 ^ 64 = 8 * 2 ^ 61) by reflexivity.
+    assert (Hlen : (Z.to_nat (2 ^ 61) < length arr)%nat) by Lia.lia.
+    case (@nth_split _ (Z.to_nat (2 ^ 61)) arr (word.of_Z 0) Hlen) as (xs & ys & E & L).
+    rewrite E in H.
+    seprewrite_in @array_append H.
+    assert (H8 : word.unsigned (word.of_Z 8 : @word.rep 64 word) = 8)
+      by (rewrite word.unsigned_of_Z; reflexivity).
+    rewrite L, Hid, H8 in H.
+    assert (Hz : (word.of_Z (8 * 2 ^ 61) : @word.rep 64 word) = word.of_Z 0)
+      by (apply word.unsigned_inj; rewrite !word.unsigned_of_Z; reflexivity).
+    rewrite Hz, word.add_0_r in H.
+    assert (H61pos : 0 < 2 ^ 61) by (apply Z.pow_pos_nonneg; Lia.lia).
+    destruct xs as [|x0 xs']; [ cbn [Datatypes.length] in L; Lia.lia | ].
+    cbn [array] in H.
+    eapply scalar_nonaliasing.
+    ecancel_assumption.
+  Qed.
+
+  (* [array_small] as stated is refutable: the boundary case length arr = 2^61. *)
+  Theorem array_small_is_false :
+    ~ (forall start arr R m,
+          m =* array scalar (word.of_Z 8) start arr * R  ->
+          Z.of_nat (@length (@word.rep 64 word) arr) * 8 < 2 ^ 64).
+  Proof.
+    pose (f := fun v : @word.rep 64 word =>
+                 LittleEndianList.le_split 8 (word.unsigned v)).
+    assert (FLv : forall v, length (f v) = 8%nat)
+      by (intros; subst f; cbn beta; apply LittleEndianList.length_le_split).
+    assert (FL : forall vs, length (flat_map f vs) = (8 * length vs)%nat).
+    { induction vs as [|v vs IH]; cbn [flat_map length]; [reflexivity|].
+      rewrite length_app, IH, FLv. Lia.lia. }
+    (* Any list of words whose byte footprint fits in the address space really does
+       have a memory satisfying its [array scalar] predicate. *)
+    assert (SAT : forall (vs : list (@word.rep 64 word)) (a : @word.rep 64 word),
+               Z.of_nat (length vs) * 8 <= 2 ^ 64 ->
+               array scalar (word.of_Z 8) a vs
+                     (map.of_list_word_at a (flat_map f vs))).
+    { induction vs as [|v vs IH]; intros a Hlen.
+      - cbn [array flat_map]. rewrite map.of_list_word_nil. cbv [emp]. auto.
+      - cbn [array flat_map] in *.
+        assert (Hl : Z.of_nat (length (f v)) = 8) by (rewrite FLv; reflexivity).
+        assert (Ht : Z.of_nat (length (f v)) + Z.of_nat (length (flat_map f vs)) <= 2 ^ 64)
+          by (rewrite FLv, FL; cbn [length] in Hlen; Lia.lia).
+        specialize (IH (word.add a (word.of_Z 8)) ltac:(cbn [length] in Hlen; Lia.lia)).
+        pose proof (proj1 ((sep_eq_of_list_word_at_app a (f v) (flat_map f vs) 8 Hl Ht)
+                             ((f v ++ flat_map f vs)$@a)) eq_refl) as Hfwd.
+        destruct Hfwd as (m1 & m2 & Hsp & Hm1 & Hm2).
+        cbv [sepclause_of_map] in Hm1, Hm2. subst m1 m2.
+        eexists _, _. split; [exact Hsp | split ].
+        + cbv [scalar truncated_word truncated_scalar sepclause_of_map].
+          subst f. cbn beta. reflexivity.
+        + exact IH. }
+    intros HH.
+    pose (arr := repeat (word.of_Z 0 : @word.rep 64 word) (Z.to_nat (2 ^ 61))).
+    assert (Hla : Z.of_nat (length arr) = 2 ^ 61)
+      by (subst arr; rewrite repeat_length, Z2Nat.id by Lia.lia; reflexivity).
+    specialize (HH (word.of_Z 0) arr (emp True) ((flat_map f arr)$@(word.of_Z 0))).
+    rewrite Hla in HH.
+    assert (Hpow : 2 ^ 61 * 8 = 2 ^ 64) by reflexivity.
+    rewrite Hpow in HH.
+    apply (Z.lt_irrefl (2 ^ 64)). apply HH.
+    apply (proj2 ((sep_emp_True_r _) _)).
+    apply SAT. Lia.lia.
+  Qed.
+
   Local Ltac no_call :=
     lazymatch goal with
     | |- Semantics.call _ _ _ _ _ _ => fail
