@@ -41,7 +41,7 @@ Module Z.
   Proof. rewrite invmod_ok, H; trivial. Qed.
 
   Lemma invmod_coprime a m (Hm : 2 <= m) (H : Z.gcd a m = 1) : invmod a m * a mod m = 1.
-  Proof. rewrite invmod_coprime', Z.mod_1_l; trivial. Admitted.
+  Proof. rewrite invmod_coprime', Z.mod_1_l by lia; trivial. Qed.
 
   Lemma invmod_prime a m (Hm : prime m) (H : a mod m <> 0) : invmod a m * a mod m = 1.
   Proof.
